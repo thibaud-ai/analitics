@@ -1,0 +1,258 @@
+// BuildTracker — PostgreSQL schema (SaaS multi-tenant, historisation sync)
+// Prisma 5.x — monetary amounts stored as Decimal(18,2) in DB; app layer uses number + explicit rounding where needed.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum OrganizationRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+enum WorkItemKind {
+  PARENT
+  CHILD
+  /// Ligne d’information de facturation (ex. « Acompte 15 % ») — montant en Acompte ST, hors budget travaux.
+  BILLING_INFO
+}
+
+enum DataSource {
+  MANUAL
+  IMPORTED
+  CALCULATED
+}
+
+enum SyncRunStatus {
+  PENDING
+  SUCCESS
+  ERROR
+}
+
+/// Rôle applicatif (pilotage chantier) — distinct des rôles d’organisation.
+enum AppRole {
+  SUPER_ADMIN
+  CHARGE_AFFAIRES
+  COMPTABLE
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String?
+  firstName     String?
+  lastName      String?
+  imageUrl      String?
+  appRole       AppRole  @default(CHARGE_AFFAIRES)
+  /// Hash bcrypt (coût 10) — null tant que l’utilisateur n’a pas défini de mot de passe
+  passwordHash  String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  memberships   OrganizationMember[]
+  resetTokens   PasswordResetToken[]
+}
+
+/// Jeton à usage unique pour réinitialisation du mot de passe (hash SHA-256 du jeton brut stocké).
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  members   OrganizationMember[]
+  projects  Project[]
+}
+
+model OrganizationMember {
+  id             String           @id @default(cuid())
+  organizationId String
+  userId         String
+  role           OrganizationRole @default(MEMBER)
+  createdAt      DateTime         @default(now())
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+}
+
+/// Chantier — champs de cadrage marché / facturation (saisis à la création)
+model Project {
+  id                        String   @id @default(cuid())
+  organizationId            String
+  name                      String
+  clientName                String
+  startDate                 DateTime @db.Date
+  forecastMonthCount        Int
+  /// Facturation mensuelle client (référence contrat)
+  monthlyClientBillingEuro  Decimal  @db.Decimal(18, 2)
+  /// Travaux supplémentaires
+  additionalWorksEuro       Decimal  @db.Decimal(18, 2)
+  /// Total marché
+  totalMarketEuro           Decimal  @db.Decimal(18, 2)
+  /// Acompte de démarrage
+  startingAdvanceEuro       Decimal  @db.Decimal(18, 2)
+  /// Total HT à facturer
+  totalBillableExVatEuro    Decimal  @db.Decimal(18, 2)
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  months       ProjectMonth[]
+  workItems    WorkItem[]
+  syncRuns     ProjectSyncRun[]
+  snapshots    ProjectSyncSnapshot[]
+
+  @@index([organizationId])
+}
+
+/// Mois généré (Mois 1 = mois de démarrage)
+model ProjectMonth {
+  id           String   @id @default(cuid())
+  projectId    String
+  monthIndex   Int
+  /// Premier jour du mois civil (normalisé UTC midi pour éviter DST)
+  periodStart  DateTime @db.Date
+  periodLabel  String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  project   Project               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  plans     WorkItemMonthlyPlan[]
+  actuals   WorkItemMonthlyActual[]
+  snapshots ProjectSyncSnapshot[]
+
+  @@unique([projectId, monthIndex])
+  @@index([projectId])
+}
+
+/// Ouvrage ou sous-ouvrage (hiérarchie)
+model WorkItem {
+  id               String       @id @default(cuid())
+  projectId        String
+  parentId         String?
+  kind             WorkItemKind
+  title            String
+  code             String?
+  sortOrder        Int          @default(0)
+  /// Budget total de ligne (€) — dérivé du % du total marché (saisi) sauf agrégats
+  totalBudgetEuro  Decimal      @db.Decimal(18, 2)
+  /// Part du total marché chantier (dérivée des € ligne / marché ; peut dépasser 100 %)
+  budgetShareOfMarketPercent Decimal @default(0) @db.Decimal(18, 6)
+  /// Mois (1-based) à partir duquel la ligne est active ; null = dès le début
+  activeFromMonthIndex Int?
+  placeholderNote      String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  project  Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parent   WorkItem?  @relation("WorkItemTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children WorkItem[] @relation("WorkItemTree")
+
+  plans     WorkItemMonthlyPlan[]
+  actuals   WorkItemMonthlyActual[]
+  snapshots ProjectSyncSnapshot[]
+
+  @@index([projectId])
+  @@index([parentId])
+}
+
+/// Prévisionnel mensuel par ligne (saisi : %)
+model WorkItemMonthlyPlan {
+  id                        String     @id @default(cuid())
+  workItemId                String
+  projectMonthId            String
+  forecastCompletionPercent Decimal    @db.Decimal(9, 4)
+  provenance                DataSource @default(MANUAL)
+  createdAt                 DateTime   @default(now())
+  updatedAt                 DateTime   @updatedAt
+
+  workItem     WorkItem     @relation(fields: [workItemId], references: [id], onDelete: Cascade)
+  projectMonth ProjectMonth @relation(fields: [projectMonthId], references: [id], onDelete: Cascade)
+
+  @@unique([workItemId, projectMonthId])
+  @@index([projectMonthId])
+}
+
+/// Réel / import sync — montants distincts client vs fournisseur
+model WorkItemMonthlyActual {
+  id                             String     @id @default(cuid())
+  workItemId                     String
+  projectMonthId                 String
+  actualSupplierCostEuro         Decimal    @default(0) @db.Decimal(18, 2)
+  actualClientInvoicedExVatEuro Decimal   @default(0) @db.Decimal(18, 2)
+  /// Amortissement acompte affecté à cette ligne pour ce mois (peut être 0)
+  advanceAmortizationEuro        Decimal    @default(0) @db.Decimal(18, 2)
+  /// Acompte sous-traitant (ST) — saisi par ligne / mois
+  acompteStEuro                  Decimal    @default(0) @db.Decimal(18, 2)
+  provenance                     DataSource @default(IMPORTED)
+  lastSyncedAt                   DateTime?
+  createdAt                      DateTime   @default(now())
+  updatedAt                      DateTime   @updatedAt
+
+  workItem     WorkItem     @relation(fields: [workItemId], references: [id], onDelete: Cascade)
+  projectMonth ProjectMonth @relation(fields: [projectMonthId], references: [id], onDelete: Cascade)
+
+  @@unique([workItemId, projectMonthId])
+  @@index([projectMonthId])
+}
+
+/// Exécution de synchronisation (job du 5 ou manuel)
+model ProjectSyncRun {
+  id              String          @id @default(cuid())
+  projectId       String
+  idempotencyKey  String          @unique
+  status          SyncRunStatus   @default(PENDING)
+  startedAt       DateTime        @default(now())
+  completedAt     DateTime?
+  errorMessage    String?
+  /// Payload brut ou métadonnées (pas les montants métier — ceux sont dans Actual + Snapshot)
+  rawPayloadJson  Json?
+  createdAt       DateTime        @default(now())
+
+  project   Project               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  snapshots ProjectSyncSnapshot[]
+
+  @@index([projectId, startedAt])
+}
+
+/// Snapshot immuable par run pour audit / rejeu (ligne + mois + montants importés)
+model ProjectSyncSnapshot {
+  id                             String   @id @default(cuid())
+  projectId                      String
+  syncRunId                      String
+  workItemId                     String
+  projectMonthId                 String
+  actualSupplierCostEuro         Decimal  @db.Decimal(18, 2)
+  actualClientInvoicedExVatEuro Decimal  @db.Decimal(18, 2)
+  advanceAmortizationEuro        Decimal  @db.Decimal(18, 2)
+  capturedAt                     DateTime @default(now())
+
+  project      Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  syncRun      ProjectSyncRun @relation(fields: [syncRunId], references: [id], onDelete: Cascade)
+  workItem     WorkItem     @relation(fields: [workItemId], references: [id], onDelete: Cascade)
+  projectMonth ProjectMonth @relation(fields: [projectMonthId], references: [id], onDelete: Cascade)
+
+  @@index([syncRunId])
+  @@index([projectId, capturedAt])
+}
